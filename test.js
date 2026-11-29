@@ -1,93 +1,96 @@
-/**
- * Automated Verification & Test Suite
- * Project: TradeVision Virtual Stock Trading Sim
- * Done By: SaiVatsal (2500040224)
- */
+'use strict';
 
-const http = require('http');
-const app = require('./server.js');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
 
-const server = app.listen(0, async () => {
+// Keep test writes away from the repository's seed data.
+const sandbox = fs.mkdtempSync(path.join(__dirname, '.test-'));
+let server;
+let timeout;
+async function run() {
+  delete process.env.VERCEL;
+  fs.mkdirSync(path.join(sandbox, 'data'));
+  fs.copyFileSync(path.join(__dirname, 'server.js'), path.join(sandbox, 'server.js'));
+  fs.copyFileSync(path.join(__dirname, 'data', 'db.json'), path.join(sandbox, 'data', 'db.json'));
+  const app = require(path.join(sandbox, 'server.js'));
+  server = await new Promise((resolve, reject) => {
+    const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+    listening.once('error', reject);
+  });
   const port = server.address().port;
-  console.log(`Running Test Suite on ephemeral port ${port}...`);
-
-  function request(path, options = {}) {
+  function request(route, method = 'GET', body) {
     return new Promise((resolve, reject) => {
-      const req = http.request(`http://localhost:${port}${path}`, options, (res) => {
-        let body = '';
-        res.on('data', chunk => body += chunk);
+      const payload = body === undefined ? null : JSON.stringify(body);
+      const req = http.request({
+        hostname: '127.0.0.1', port, path: route, method,
+        headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}
+      }, res => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { text += chunk; });
+        res.on('error', reject);
         res.on('end', () => {
-          try {
-            resolve({ status: res.statusCode, data: JSON.parse(body) });
-          } catch (e) {
-            resolve({ status: res.statusCode, raw: body });
-          }
+          try { resolve({ status: res.statusCode, data: JSON.parse(text) }); }
+          catch (error) { reject(error); }
         });
       });
+      req.setTimeout(5000, () => req.destroy(new Error('Request timed out')));
       req.on('error', reject);
-      if (options.body) req.write(JSON.stringify(options.body));
-      req.end();
+      req.end(payload);
     });
   }
 
-  try {
-    // 1. Health Check
-    const health = await request('/api/health');
-    console.log('✔ Health Check:', health.status === 200 ? 'PASSED' : 'FAILED');
+  const health = await request('/api/health');
+  assert.equal(health.status, 200, 'health endpoint');
+  const me = await request('/api/auth/me');
+  assert.equal(me.status, 200, 'demo session endpoint');
+  assert.equal(me.data.authenticated, true, 'demo session flag');
+  const users = await request('/api/auth/users');
+  assert.equal(users.status, 200, 'demo users endpoint');
+  assert.ok(Array.isArray(users.data) && users.data.length >= 4, 'users must be an array of demo personas');
+  const login = await request('/api/auth/login', 'POST', { email: 'demo@example.test', role: 'Administrator' });
+  assert.equal(login.status, 200, 'demo login status');
+  assert.equal(typeof login.data.token, 'string', 'demo token type');
+  assert.ok(login.data.token.length > 0, 'demo token must not be empty');
 
-    // 2. Auth Endpoints Verification
-    const authMe = await request('/api/auth/me');
-    console.log('✔ GET /api/auth/me:', authMe.status === 200 && authMe.data.authenticated ? 'PASSED' : 'FAILED');
+  const route = "/api/stocks";
+  const before = await request(route);
+  assert.equal(before.status, 200, 'list status');
+  assert.ok(Array.isArray(before.data), 'list returns an array');
+  const created = await request(route, 'POST', { name: 'Smoke test record', status: 'Test' });
+  assert.equal(created.status, 201, 'create status');
+  assert.ok(created.data.id, 'created ID');
+  const itemRoute = route + '/' + encodeURIComponent(created.data.id);
+  const retrieved = await request(itemRoute);
+  assert.equal(retrieved.status, 200, 'read status');
+  assert.equal(retrieved.data.name, 'Smoke test record', 'created data persisted');
+  const updated = await request(itemRoute, 'PUT', { status: 'Verified Test' });
+  assert.equal(updated.status, 200, 'update status');
+  const reread = await request(itemRoute);
+  assert.equal(reread.data.status, 'Verified Test', 'updated data persisted');
+  const removed = await request(itemRoute, 'DELETE');
+  assert.equal(removed.status, 200, 'delete status');
+  assert.equal((await request(itemRoute)).status, 404, 'deleted item is missing');
+  const after = await request(route);
+  assert.equal(after.status, 200, 'final list status');
+  assert.deepEqual(after.data, before.data, 'CRUD cycle preserves existing records');
+  console.log('API smoke tests passed. Demo authentication is not a security validation.');
+}
 
-    const authUsers = await request('/api/auth/users');
-    console.log('✔ GET /api/auth/users:', authUsers.status === 200 && authUsers.data.personas.length >= 4 ? 'PASSED' : 'FAILED');
+timeout = setTimeout(() => {
+  console.error('Test suite timed out');
+  process.exitCode = 1;
+  if (server) server.closeAllConnections?.();
+}, 20000);
 
-    const authLogin = await request('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: { email: 'admin@saivatsal.dev', role: 'Administrator' }
-    });
-    console.log('✔ POST /api/auth/login (JWT Issue):', authLogin.status === 200 && authLogin.data.token ? 'PASSED' : 'FAILED');
-
-    // 3. GET all
-    const all = await request('/api/stocks');
-    console.log(`✔ GET /api/stocks: PASSED (${all.data.length} records)`);
-
-    // 4. POST new item
-    const postRes = await request('/api/stocks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: {
-        title: 'Test Item Name / Title',
-        category: 'Test Category / Domain',
-        status: 'Test Current Status',
-        value: 99,
-        details: 'Test Description & Parameters'
-      }
-    });
-    console.log('✔ POST Create Item:', postRes.status === 201 ? 'PASSED' : 'FAILED');
-    const createdId = postRes.data.id;
-
-    // 5. PUT update item
-    const putRes = await request(`/api/stocks/${createdId}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: { status: 'Verified Test' }
-    });
-    console.log('✔ PUT Update Item:', putRes.status === 200 ? 'PASSED' : 'FAILED');
-
-    // 6. DELETE item
-    const delRes = await request(`/api/stocks/${createdId}`, {
-      method: 'DELETE'
-    });
-    console.log('✔ DELETE Item:', delRes.status === 200 ? 'PASSED' : 'FAILED');
-
-    console.log(`🎉 All tests passed successfully for ${app.get ? 'TradeVision Virtual Stock Trading Sim' : 'Project'}! Done By SaiVatsal 2500040224`);
-    server.close();
-    process.exit(0);
-  } catch (err) {
-    console.error('❌ Test failed:', err);
-    server.close();
-    process.exit(1);
-  }
+run().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(async () => {
+  clearTimeout(timeout);
+  if (server) await new Promise(resolve => server.close(resolve));
+  fs.rmSync(sandbox, { recursive: true, force: true });
 });
+
